@@ -58,6 +58,18 @@ td,th{border:1px solid #ccc;padding:3px 8px;white-space:nowrap}
   </div>
 </section>
 
+<!-- ============ HERRAMIENTA 2: CARTERA FALLIDA AFINIA ============ -->
+<section class="herramienta" id="cartera-fallida" data-titulo="Cartera fallida Afinia">
+  <h2>Cartera fallida Afinia</h2>
+  <p>Carga el archivo plano de cartera fallida (27 columnas). El Excel sale con el encabezado, la columna <b>total</b> (importe total menos importe a cuenta) y la suma de esa columna al final, que es el valor que se compara con la carta.</p>
+  <p><input id="cf-entrada" type="file" multiple></p>
+  <table id="cf-archivos" hidden>
+    <thead><tr><th>Archivo</th><th>Filas</th><th>Importe total</th><th>Importe a cuenta</th><th>Total (carta)</th><th></th></tr></thead>
+    <tbody></tbody>
+  </table>
+  <div id="cf-estado" style="margin:10px 0;font-weight:bold"></div>
+</section>
+
 <!-- ============ AQUÍ VAN LAS PRÓXIMAS HERRAMIENTAS ============ -->
 
 </main>
@@ -88,8 +100,20 @@ td,th{border:1px solid #ccc;padding:3px 8px;white-space:nowrap}
 <script id="nucleo">
 // ---------- Planos a Excel: lógica ----------
 function decodificar(buf){
-  try{ return new TextDecoder('utf-8',{fatal:true}).decode(buf).replace(/^\uFEFF/,''); }
-  catch(e){ return new TextDecoder('windows-1252').decode(buf); }
+  const utf=new TextDecoder('utf-8',{fatal:true}), lat=new TextDecoder('windows-1252');
+  try{ return utf.decode(buf).replace(/^\uFEFF/,''); }catch(e){}
+  // Codificación mezclada: se decide línea por línea
+  const u=new Uint8Array(buf), partes=[]; let ini=0;
+  for(let i=0;i<=u.length;i++){
+    if(i===u.length || u[i]===10){
+      const linea=u.subarray(ini,i); let alto=false;
+      for(let k=0;k<linea.length;k++){ if(linea[k]>127){ alto=true; break; } }
+      if(!alto) partes.push(lat.decode(linea));
+      else{ try{ partes.push(utf.decode(linea)); }catch(e){ partes.push(lat.decode(linea)); } }
+      ini=i+1;
+    }
+  }
+  return partes.join('\n');
 }
 function detectarDelimitador(lineas){
   const muestra=lineas.slice(0,50), cands=['\t','|',';',','];
@@ -222,6 +246,93 @@ const NOMBRE_DELIM={'\t':'tabulador','|':'barra |',';':'punto y coma',',':'coma'
       setTimeout(()=>URL.revokeObjectURL(a.href),5000);
       estado('Descargado: '+nombre+' con '+archivos.length+' hoja(s).');
     }catch(e){ estado('No se pudo crear el Excel: '+e.message); }
+  });
+})();
+</script>
+
+<script id="nucleo-cf">
+// ---------- Cartera fallida Afinia: lógica ----------
+const CF_ENC=['cod_depto','nis_rad','nic','simbolo_var','tarifa','f_fact_ant','f_lec','f_fact','f_puesta','f_vcto','cod_unicom','nom_cli','docu_cli','tel.cliente','departamento','municipio','localidad','barrio','direccion suministro','ref_dir_sum','departamento_env','municipio_env','localidad_env','barrio_env','direccion_envio','importe total','importe a cuenta','total'];
+const cfRedondear=n=>Math.round(n*100)/100;
+function cfLeer(texto){
+  const lineas=texto.split(/\r\n|\n|\r/).filter(l=>l.trim()!=='');
+  const filas=[]; let sumaImporte=0, sumaCuenta=0, sumaTotal=0;
+  for(let i=0;i<lineas.length;i++){
+    const f=lineas[i].split('\t').map(valor);
+    if(f.length!==27) throw new Error('la línea '+(i+1)+' tiene '+f.length+' columnas y deben ser 27');
+    if(typeof f[25]!=='number' || typeof f[26]!=='number') throw new Error('la línea '+(i+1)+' no tiene números en los importes');
+    const t=cfRedondear(f[25]-f[26]);
+    sumaImporte+=f[25]; sumaCuenta+=f[26]; sumaTotal+=t;
+    f.push(t); filas.push(f);
+  }
+  return {filas, sumaImporte:cfRedondear(sumaImporte), sumaCuenta:cfRedondear(sumaCuenta), sumaTotal:cfRedondear(sumaTotal)};
+}
+function cfLibro(a){
+  const n=a.filas.length, ult=n+1, filaSuma=n+2;
+  const ws=XLSX.utils.aoa_to_sheet([CF_ENC].concat(a.filas));
+  for(let r=2;r<=ult;r++){
+    const z=ws['Z'+r], aa=ws['AA'+r], ab=ws['AB'+r];
+    if(z) z.z='#,##0.00'; if(aa) aa.z='#,##0.00';
+    if(ab){ ab.f='Z'+r+'-AA'+r; ab.z='#,##0.00'; }
+  }
+  ws['AA'+filaSuma]={t:'s',v:'Suma total'};
+  ws['AB'+filaSuma]={t:'n',v:a.sumaTotal,f:'SUM(AB2:AB'+ult+')',z:'#,##0.00'};
+  ws['!ref']='A1:AB'+filaSuma;
+  ws['!autofilter']={ref:'A1:AB'+ult};
+  ws['!cols']=CF_ENC.map((h,i)=>({wch:i>=25?18:(i===11||i===18||i===24?34:Math.max(h.length+2,12))}));
+  const wb=XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb,ws,'cartera_fallida');
+  return XLSX.write(wb,{bookType:'xlsx',type:'array'});
+}
+</script>
+
+<script>
+// ---------- Cartera fallida Afinia: pantalla ----------
+(function(){
+  const $=id=>document.getElementById(id);
+  const plata=n=>n.toLocaleString('es-CO',{minimumFractionDigits:2,maximumFractionDigits:2});
+  const estado=m=>{ $('cf-estado').textContent=m||''; };
+  let archivos=[];
+  function pintar(){
+    const tb=$('cf-archivos').tBodies[0]; tb.textContent='';
+    archivos.forEach((a,i)=>{
+      const tr=document.createElement('tr');
+      [a.nombre,a.filas.length.toLocaleString('es-CO'),plata(a.sumaImporte),plata(a.sumaCuenta),plata(a.sumaTotal)].forEach((v,k)=>{
+        const td=document.createElement('td'); td.textContent=v; if(k>0) td.style.textAlign='right'; if(k===4) td.style.fontWeight='bold'; tr.append(td);
+      });
+      const td=document.createElement('td');
+      const d=document.createElement('button'); d.type='button'; d.textContent='Descargar Excel';
+      d.addEventListener('click',()=>descargar(a));
+      const q=document.createElement('button'); q.type='button'; q.textContent='Quitar';
+      q.addEventListener('click',()=>{ archivos.splice(i,1); pintar(); });
+      td.append(d,' ',q); tr.append(td); tb.append(tr);
+    });
+    $('cf-archivos').hidden=!archivos.length;
+  }
+  function descargar(a){
+    if(typeof XLSX==='undefined'){ estado('No cargó el generador de Excel. Revisa tu conexión a internet y recarga la página.'); return; }
+    estado('Armando el Excel de '+a.nombre+'…');
+    setTimeout(()=>{
+      try{
+        const nombre=a.nombre.replace(/\.(txt|csv|dat|tsv)$/i,'')+'.xlsx';
+        const blob=new Blob([cfLibro(a)],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
+        const l=document.createElement('a'); l.href=URL.createObjectURL(blob); l.download=nombre;
+        document.body.append(l); l.click(); l.remove();
+        setTimeout(()=>URL.revokeObjectURL(l.href),5000);
+        estado('Descargado: '+nombre+'. Total para comparar con la carta: '+plata(a.sumaTotal));
+      }catch(e){ estado('No se pudo crear el Excel: '+e.message); }
+    },30);
+  }
+  $('cf-entrada').addEventListener('change',async e=>{
+    const lista=[...e.target.files]; e.target.value='';
+    const errores=[];
+    for(const f of lista){
+      estado('Leyendo '+f.name+'…');
+      try{ archivos.push({nombre:f.name,...cfLeer(decodificar(await f.arrayBuffer()))}); }
+      catch(err){ errores.push(f.name+': '+err.message); }
+    }
+    pintar();
+    estado(errores.length?'No se pudo leer '+errores.join(' | '):'Listo. Revisa el total y descarga el Excel.');
   });
 })();
 </script>
